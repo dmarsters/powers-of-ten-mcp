@@ -6,6 +6,10 @@ Three-layer architecture for zero-cost scale aesthetic composition:
 - Layer 2: Deterministic mapping (intent → parameters, scale vocabulary)
 - Layer 3: Claude synthesis interface
 
+Phase 2.7+: Inverse decomposition (description → 5D coordinates)
+    - decompose_scale_from_description: text → keyword match → softmax blend → coords
+    - validate_scale_decomposition_fidelity: round-trip self-test
+
 Phase 2.6: Rhythmic presets with 5 curated oscillation patterns
     - zoom_pulse (16):          human_body ↔ cellular (body ↔ micro)
     - cosmic_breathing (30):    subatomic ↔ observable_universe (full range, LCM hub)
@@ -28,6 +32,7 @@ and the characteristic phenomena that emerge at each scale order.
 from fastmcp import FastMCP
 import json
 import math
+import re
 from typing import Dict, List, Any, Optional
 
 mcp = FastMCP("Powers of Ten")
@@ -1178,6 +1183,206 @@ def generate_scale_sequence_prompts(
 
 
 # ============================================================================
+# DECOMPOSITION ENGINE — Inverse pipeline: text description → 5D coordinates
+# Layer 2: deterministic keyword matching, 0 LLM tokens
+# ============================================================================
+
+_STOP_WORDS = frozenset({
+    'a','an','the','in','on','at','to','of','for','with','by','from','and',
+    'or','but','as','is','are','was','were','be','been','being','has','have',
+    'had','do','does','did','no','not','all','its','this','that','into','over',
+})
+
+def _decompose_extract_fragments(keyword: str) -> List[str]:
+    """Sliding window (2-4 words) over keyword phrase."""
+    words = keyword.lower().split()
+    frags = []
+    if len(words) >= 3:
+        frags.append(keyword.lower())
+    for ws in [4, 3, 2]:
+        for i in range(len(words) - ws + 1):
+            chunk = words[i:i + ws]
+            if any(len(w) > 3 and w not in _STOP_WORDS for w in chunk):
+                frags.append(' '.join(chunk))
+    return frags
+
+def _decompose_score_type(vtype_data: dict, words: set, full_text: str) -> tuple:
+    """Score one visual type against input text. Returns (score, matched_fragments)."""
+    score = 0.0
+    matched = []
+    # Keyword matching
+    for kw in vtype_data.get("keywords", []):
+        frags = _decompose_extract_fragments(kw)
+        best_s, best_f = 0.0, None
+        for f in frags:
+            if f in full_text:
+                if 1.0 > best_s:
+                    best_s, best_f = 1.0, f
+            else:
+                fw = set(f.split()) - _STOP_WORDS
+                if fw:
+                    ov = len(fw & words) / len(fw)
+                    ws = ov * 0.3
+                    if ws > best_s:
+                        best_s, best_f = ws, f
+        if best_f and best_s > 0:
+            score += best_s
+            matched.append(best_f)
+    # Optical property matching
+    for pn, pv in vtype_data.get("optical", {}).items():
+        pw = set(pv.lower().replace('_', ' ').split())
+        po = len(pw & words)
+        if po > 0:
+            score += 0.5 * (po / len(pw))
+            matched.append(f"optical:{pv}")
+    # Color association matching
+    for color in vtype_data.get("color_associations", []):
+        cl = color.lower()
+        if cl in full_text:
+            score += 0.4
+            matched.append(f"color:{color}")
+        else:
+            cw = set(cl.split()) - _STOP_WORDS
+            if cw and len(cw & words) > 0:
+                score += 0.2 * (len(cw & words) / len(cw))
+    return score, matched
+
+def _decompose_scale(description: str) -> dict:
+    """Decompose text description into 5D scale coordinates.
+
+    Algorithm: tokenize → score 6 visual types → softmax blend → 5D coords.
+    Layer 2: deterministic, 0 LLM tokens.
+    """
+    lower = description.lower()
+    words = set(re.findall(r'[a-z]+(?:-[a-z]+)*', lower))
+
+    type_scores = {}
+    all_matched = {}
+    for vid, vd in SCALE_VISUAL_TYPES.items():
+        s, m = _decompose_score_type(vd, words, lower)
+        type_scores[vid] = s
+        all_matched[vid] = m
+
+    max_score = max(type_scores.values()) if type_scores else 0
+    # Max possible ≈ 5 keywords × 1.0 + 3 optical × 0.5 + 5 colors × 0.4 = 8.5
+    max_possible = 5 * 1.0 + 3 * 0.5 + 5 * 0.4
+    confidence = min(1.0, max_score / max_possible) if max_possible > 0 else 0.0
+
+    if confidence < 0.05:
+        return {
+            "coordinates": {p: 0.5 for p in SCALE_PARAMETER_NAMES},
+            "confidence": 0.0, "nearest_type": "", "type_scores": type_scores,
+            "type_weights": {}, "matched_fragments": [],
+            "optical_match": {}, "color_matches": [],
+        }
+
+    # Softmax with temperature 1.5
+    t = 1.5
+    ms = max(type_scores.values())
+    exps = {k: math.exp((v - ms) / t) for k, v in type_scores.items()}
+    total = sum(exps.values())
+    weights = {k: v / total for k, v in exps.items()}
+
+    # Blend coordinates
+    coords = {p: 0.0 for p in SCALE_PARAMETER_NAMES}
+    for vid, vd in SCALE_VISUAL_TYPES.items():
+        w = weights.get(vid, 0)
+        if w > 0:
+            for p in SCALE_PARAMETER_NAMES:
+                coords[p] += w * vd["center"].get(p, 0)
+
+    nearest = max(type_scores, key=type_scores.get)
+    nc = SCALE_VISUAL_TYPES[nearest]["center"]
+    ndist = math.sqrt(sum((coords[p] - nc.get(p, 0)) ** 2 for p in SCALE_PARAMETER_NAMES))
+
+    # Collect metadata
+    optical_match = {}
+    color_matches = []
+    frag_list = []
+    for vid, mlist in all_matched.items():
+        for m in mlist:
+            if m.startswith("optical:"):
+                oval = m.split(":", 1)[1]
+                for pn, pv in SCALE_VISUAL_TYPES[vid].get("optical", {}).items():
+                    if pv == oval:
+                        optical_match[pn] = oval
+            elif m.startswith("color:"):
+                color_matches.append(m.split(":", 1)[1])
+            else:
+                if m not in frag_list:
+                    frag_list.append(m)
+
+    return {
+        "coordinates": {k: round(v, 4) for k, v in coords.items()},
+        "confidence": round(confidence, 4),
+        "nearest_type": nearest,
+        "nearest_type_distance": round(ndist, 4),
+        "type_scores": {k: round(v, 3) for k, v in type_scores.items()},
+        "type_weights": {k: round(v, 4) for k, v in weights.items()},
+        "matched_fragments": frag_list[:10],
+        "optical_match": optical_match,
+        "color_matches": color_matches[:8],
+    }
+
+
+@mcp.tool()
+def decompose_scale_from_description(description: str) -> str:
+    """Decompose text description into 5D scale coordinates. Layer 2 (0 tokens).
+
+    Inverse of the generative pipeline: takes a text description of an image
+    or aesthetic artifact and recovers the Powers of Ten parameter coordinates.
+
+    Uses keyword matching against the 6 visual vocabulary types
+    (quantum_field, molecular_machinery, living_texture, human_habitation,
+    geographic_survey, cosmic_deep) to determine weighted blend coordinates.
+
+    Args:
+        description: Image description text (from Claude vision, user text,
+                     or any text describing an aesthetic artifact).
+
+    Returns:
+        JSON with coordinates (5D), confidence, nearest_type, matched_fragments,
+        type_scores, type_weights, optical_match, color_matches.
+    """
+    result = _decompose_scale(description)
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool()
+def validate_scale_decomposition_fidelity() -> str:
+    """Self-test: round-trip each visual type's keywords through decomposition. Layer 2 (0 tokens).
+
+    For each of the 6 visual types, uses its own keywords as the description,
+    decomposes to coordinates, and compares against the type's known center.
+    Reports nearest-type accuracy and mean reconstruction error.
+    """
+    results = []
+    for vid, vd in SCALE_VISUAL_TYPES.items():
+        desc = ". ".join(vd["keywords"])
+        r = _decompose_scale(desc)
+        errs = {p: abs(vd["center"].get(p, 0) - r["coordinates"].get(p, 0))
+                for p in SCALE_PARAMETER_NAMES}
+        avg_err = sum(errs.values()) / len(errs)
+        results.append({
+            "type_id": vid, "confidence": r["confidence"],
+            "nearest_type": r["nearest_type"],
+            "correct": r["nearest_type"] == vid,
+            "reconstruction_error": round(avg_err, 4),
+            "param_errors": {k: round(v, 4) for k, v in errs.items()},
+            "matched_count": len(r["matched_fragments"]),
+        })
+    correct = sum(1 for r in results if r["correct"])
+    avg_e = sum(r["reconstruction_error"] for r in results) / len(results)
+    return json.dumps({
+        "domain_id": "scale", "total_types": len(results),
+        "correct_nearest_count": correct,
+        "nearest_accuracy": round(correct / len(results), 3),
+        "mean_reconstruction_error": round(avg_e, 4),
+        "per_type_results": results,
+    }, indent=2)
+
+
+# ============================================================================
 # DOMAIN REGISTRY + SERVER INFO
 # ============================================================================
 
@@ -1206,7 +1411,7 @@ def get_server_info() -> str:
     """Get information about the Powers of Ten MCP server."""
     return json.dumps({
         "name": "Powers of Ten / Scale Orders MCP",
-        "version": "1.0.0-phase2.7+tier4d",
+        "version": "1.1.0-phase2.7+tier4d+decompose",
         "architecture": "three_layer_olog",
         "description": (
             "Physical scale composition from 10⁻¹⁸ to 10²⁶ metres. "
@@ -1226,6 +1431,12 @@ def get_server_info() -> str:
         "phase_2_7": {
             "attractors": list(SCALE_ATTRACTOR_PRESETS.keys()),
             "prompt_modes": ["composite", "split_view", "sequence"],
+        },
+        "decomposition": {
+            "tools": ["decompose_scale_from_description", "validate_scale_decomposition_fidelity"],
+            "algorithm": "keyword_matching_softmax_blend",
+            "visual_types_used": len(SCALE_VISUAL_TYPES),
+            "cost": "0 tokens (Layer 2 deterministic)",
         },
         "scale_range": "10⁻¹⁸ m (subatomic) to 10²⁶ m (observable universe)",
         "cost_model": "0 tokens Layers 1-2, creative synthesis at Layer 3",
